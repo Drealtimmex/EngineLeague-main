@@ -20,6 +20,7 @@ const lineupSnapshotSchema = new mongoose.Schema(
     captain: { type: mongoose.Schema.Types.ObjectId, ref: "Player", default: null },
     resolvedCaptain: { type: mongoose.Schema.Types.ObjectId, ref: "Player", default: null },
     viceCaptain: { type: mongoose.Schema.Types.ObjectId, ref: "Player", default: null },
+    resolvedVice: { type: mongoose.Schema.Types.ObjectId, ref: "Player", default: null },
     setAt: { type: Date, default: Date.now },
     // optional: whether this snapshot is intended to be the durable default lineup
     isDefault: { type: Boolean, default: false },

@@ -161,6 +161,12 @@ function setMapValue(mapLike, key, value) {
   return { ...(mapLike || {}), [String(key)]: value };
 }
 
+function mapToPlainObject(mapLike) {
+  return mapLike && typeof mapLike.entries === "function"
+    ? Object.fromEntries(mapLike.entries())
+    : { ...(mapLike || {}) };
+}
+
 // Match entries are the source of truth. Always replace the full GW summary so
 // corrected/reverted matches cannot leave stale values in a prior GW bucket.
 function rebuildFantasyTeamTotals(teamDoc) {
@@ -1047,8 +1053,9 @@ export const getFantasyTeamByLoggedId = async (req, res, next) => {
  * Match scoring: starter +2, substitute appearance +1; goals +6/+5/+4
  * by goalkeeper/defender, midfielder, forward; assist +3; MOTM +3;
  * yellow -1, red -3; clean sheet +4 for GK/DEF and +1 for MID.
- * Team result does not grant extra points. Fantasy team selection applies
- * captain/triple-captain multipliers and controls bench eligibility separately.
+ * Played players also receive +3 for a win, +2 for a draw, or +1 for a loss.
+ * Fantasy team selection applies captain/triple-captain multipliers and
+ * controls bench eligibility separately.
  */
 
 /**
@@ -1056,13 +1063,14 @@ export const getFantasyTeamByLoggedId = async (req, res, next) => {
  *
  * - perf: object containing goals, assists, cards, manOfTheMatch, started, subOn
  * - posCategory: "GK"|"DEF"|"MID"|"FWD"
- * - concededGoals: number or null when the player's match team is unknown
+ * - concededGoals: number (uses the established zero default when team data is missing)
  * - started: boolean
  * - subOn: boolean
+ * - teamOutcome: "win" | "draw" | "loss" | null (applies only if player played)
  *
  * Returns integer points (rounded)
  */
-export function calculatePlayerMatchPoints(perf = {}, posCategory = "MID", concededGoals = null, started = false, subOn = false) {
+export function calculatePlayerMatchPoints(perf = {}, posCategory = "MID", concededGoals = 0, started = false, subOn = false, teamOutcome = null) {
   // A player with no recorded start or substitute appearance must score zero,
   // even if an inconsistent match event references them.
   if (!started && !subOn) return 0;
@@ -1073,12 +1081,13 @@ export function calculatePlayerMatchPoints(perf = {}, posCategory = "MID", conce
   if (started) pts += 2;
   else if (subOn) pts += 1;
 
+  // Preserve the established result bonus for every player who appeared.
+  if (teamOutcome === "win") pts += 3;
+  else if (teamOutcome === "draw") pts += 2;
+  else if (teamOutcome === "loss") pts += 1;
+
   // Goals
-  const toNonNegativeCount = (value) => {
-    const numeric = Number(value);
-    return Number.isFinite(numeric) ? Math.max(0, Math.trunc(numeric)) : 0;
-  };
-  const goals = toNonNegativeCount(perf.goals);
+  const goals = Number(perf.goals || 0);
   if (goals > 0) {
     if (posCategory === "GK" || posCategory === "DEF") pts += 6 * goals;
     else if (posCategory === "MID") pts += 5 * goals;
@@ -1086,20 +1095,18 @@ export function calculatePlayerMatchPoints(perf = {}, posCategory = "MID", conce
   }
 
   // Assists
-  pts += 3 * toNonNegativeCount(perf.assists);
+  pts += 3 * Number(perf.assists || 0);
 
   // Man of the match
   if (perf.manOfTheMatch) pts += 3;
 
   // Cards
-  pts -= toNonNegativeCount(perf.yellowCards);
+  pts -= Number(perf.yellowCards || 0);
   if (perf.redCard) pts -= 3;
 
   // Clean sheet
-  const hasKnownConcededGoals = concededGoals !== null && concededGoals !== undefined
-    && Number.isFinite(Number(concededGoals)) && Number(concededGoals) >= 0;
-  if ((started || subOn) && hasKnownConcededGoals && (posCategory === "GK" || posCategory === "DEF") && Number(concededGoals) === 0) pts += 4;
-  if ((started || subOn) && hasKnownConcededGoals && posCategory === "MID" && Number(concededGoals) === 0) pts += 1;
+  if ((started || subOn) && (posCategory === "GK" || posCategory === "DEF") && Number(concededGoals || 0) === 0) pts += 4;
+  if ((started || subOn) && posCategory === "MID" && Number(concededGoals || 0) === 0) pts += 1;
 
   return Math.round(pts);
 }
@@ -1110,15 +1117,57 @@ function positionForPlayer(player) {
   return normalizePositionCategory(pos);
 }
 
+export async function invalidateFantasyGameweekAutoSubs(competitionId, gameweekNumber) {
+  if (!competitionId || !gameweekNumber) return false;
+  const gameweek = await Gameweek.findOne({ competitionId, number: gameweekNumber }).select("_id").lean().exec();
+  if (!gameweek) return false;
+  const snapshotPath = `lineupSnapshots.${String(gameweekNumber)}`;
+  await Gameweek.updateOne({ _id: gameweek._id }, { $set: { fantasyAutoSubsProcessedAt: null } }).exec();
+  await FantasyTeam.updateMany(
+    { competitionId },
+    { $unset: {
+      [`${snapshotPath}.resolvedStarting`]: 1,
+      [`${snapshotPath}.resolvedCaptain`]: 1,
+      [`${snapshotPath}.resolvedVice`]: 1,
+    } },
+  ).exec();
+  return true;
+}
+
 async function applyAutomaticBenchSubs(competitionId, gameweekNumber, session) {
   if (!gameweekNumber) return;
   const gameweek = await bindSession(Gameweek.findOne({ competitionId, number: gameweekNumber }), session).lean().exec();
   if (!gameweek) return;
   const fixtures = await bindSession(Fixture.find({ _id: { $in: gameweek.fixtures } }), session).lean().exec();
+  const fixtureSetComplete = fixtures.length === (gameweek.fixtures || []).length && fixtures.every((fixture) => !!fixture.match);
   const matchIds = fixtures.map((f) => f.match).filter(Boolean);
-  if (!matchIds.length) return;
+  if (!matchIds.length) {
+    if (!fixtureSetComplete) await invalidateFantasyGameweekAutoSubs(competitionId, gameweekNumber);
+    return false;
+  }
   const matches = await bindSession(Match.find({ _id: { $in: matchIds } }), session).lean().exec();
-  if (matches.length !== matchIds.length || matches.some((m) => !m.fulltime)) return;
+  if (!fixtureSetComplete || matches.length !== matchIds.length || matches.some((m) => !m.fulltime)) {
+    // A reverted or rescheduled fixture makes the gameweek provisional again.
+    // Remove its old resolution so it cannot be shown as a final auto-sub XI.
+    if (session) {
+      const snapshotPath = `lineupSnapshots.${String(gameweekNumber)}`;
+      await bindSession(Gameweek.updateOne(
+        { _id: gameweek._id },
+        { $set: { fantasyAutoSubsProcessedAt: null } },
+      ), session).exec();
+      await bindSession(FantasyTeam.updateMany(
+        { competitionId },
+        { $unset: {
+          [`${snapshotPath}.resolvedStarting`]: 1,
+          [`${snapshotPath}.resolvedCaptain`]: 1,
+          [`${snapshotPath}.resolvedVice`]: 1,
+        } },
+      ), session).exec();
+    } else {
+      await invalidateFantasyGameweekAutoSubs(competitionId, gameweekNumber);
+    }
+    return false;
+  }
 
   const played = new Set();
   const markPlayed = (value) => {
@@ -1128,7 +1177,6 @@ async function applyAutomaticBenchSubs(competitionId, gameweekNumber, session) {
     for (const id of [...(match.lineups?.home || []), ...(match.lineups?.away || [])]) markPlayed(id);
     for (const sub of match.substitutions || []) {
       markPlayed(sub.playerIn);
-      markPlayed(sub.playerOut);
     }
     for (const goal of match.goals || []) for (const id of [goal.scorer, goal.assist, goal.ownBy]) markPlayed(id);
     for (const card of match.cards || []) markPlayed(card.player);
@@ -1137,8 +1185,9 @@ async function applyAutomaticBenchSubs(competitionId, gameweekNumber, session) {
   const stats = await bindSession(Player.find({ "fantasyStats.match": { $in: matchIds } }), session).select("position fantasyStats").lean().exec();
   const playerById = new Map(stats.map((p) => [String(p._id), p]));
   const pointsByMatch = new Map();
+  const matchIdSet = new Set(matchIds.map(String));
   for (const p of stats) for (const stat of p.fantasyStats || []) {
-    if (!matchIds.some((id) => String(id) === String(stat.match))) continue;
+    if (!matchIdSet.has(String(stat.match))) continue;
     if (stat.competitionId && String(stat.competitionId) !== String(competitionId)) continue;
     if (stat.gameweek != null && Number(stat.gameweek) !== Number(gameweekNumber)) continue;
     const matchKey = String(stat.match);
@@ -1147,6 +1196,8 @@ async function applyAutomaticBenchSubs(competitionId, gameweekNumber, session) {
   }
 
   const fantasyTeams = await bindSession(FantasyTeam.find({ competitionId }), session).exec();
+  const fantasyTeamBulkOps = [];
+  const matchPointBulkOps = new Map(matches.map((match) => [String(match._id), []]));
   const allSquadIds = fantasyTeams.flatMap((team) => getFantasyTeamGwSnapshot(team, gameweekNumber).squad.map(String));
   const allPlayerDocs = await bindSession(Player.find({ _id: { $in: allSquadIds } }), session).select("position").lean().exec();
   for (const player of allPlayerDocs) if (!playerById.has(String(player._id))) playerById.set(String(player._id), player);
@@ -1217,11 +1268,12 @@ async function applyAutomaticBenchSubs(competitionId, gameweekNumber, session) {
         contributions.push({ playerId, points, countedPoints, isStarting: startingSet.has(playerId), isCaptain, isVice: String(resolvedVice || "") === playerId });
       }
       matchPoints[String(match._id)] = { points: total, gameweek: gameweekNumber, contributors: contributions };
-      const updateMatchPoints = Match.updateOne(
-        { _id: match._id },
-        { $set: { [`fantasyTeamPoints.${String(team._id)}`]: total } },
-      );
-      await bindSession(updateMatchPoints, session).exec();
+      matchPointBulkOps.get(String(match._id)).push({
+        updateOne: {
+          filter: { _id: match._id },
+          update: { $set: { [`fantasyTeamPoints.${String(team._id)}`]: total } },
+        },
+      });
     }
 
     team.matchPoints = matchPoints;
@@ -1232,11 +1284,75 @@ async function applyAutomaticBenchSubs(competitionId, gameweekNumber, session) {
       resolvedVice: resolvedVice ? String(resolvedVice) : null,
       setAt: new Date(), isDefault: false,
     });
-    team.markModified("matchPoints");
-    team.markModified("gameweekPoints");
-    team.markModified("lineupSnapshots");
-    await team.save(session ? { session } : {});
+    fantasyTeamBulkOps.push({
+      updateOne: {
+        filter: { _id: team._id },
+        update: {
+          $set: {
+            matchPoints: mapToPlainObject(team.matchPoints),
+            gameweekPoints: mapToPlainObject(team.gameweekPoints),
+            points: Number(team.points || 0),
+            lineupSnapshots: mapToPlainObject(team.lineupSnapshots),
+          },
+        },
+      },
+    });
   }
+
+  const bulkOptions = session ? { session, ordered: true } : { ordered: true };
+  if (fantasyTeamBulkOps.length) await FantasyTeam.bulkWrite(fantasyTeamBulkOps, bulkOptions);
+  for (const match of matches) {
+    const matchOps = matchPointBulkOps.get(String(match._id));
+    if (matchOps?.length) await Match.bulkWrite(matchOps, bulkOptions);
+  }
+  await bindSession(Gameweek.updateOne(
+    { _id: gameweek._id },
+    { $set: { fantasyAutoSubsProcessedAt: new Date() } },
+  ), session).exec();
+  return true;
+}
+
+// Recovery sweep used by cron: only gameweeks without a completion marker in
+// the active competition are considered. Recompute their finished matches,
+// then resolve one final time from each deadline snapshot.
+export async function reconcilePendingFantasyGameweeks() {
+  const activeCompetition = await Competition.findOne({ isActive: true }).sort({ createdAt: -1 }).select("_id").lean().exec();
+  if (!activeCompetition) return { competitionId: null, gameweeksChecked: 0, gameweeksFinalized: 0, failed: 0 };
+
+  const pendingGameweeks = await Gameweek.find({
+    competitionId: activeCompetition._id,
+    fantasyAutoSubsProcessedAt: null,
+  }).sort({ number: 1 }).lean().exec();
+  let gameweeksFinalized = 0;
+  let failed = 0;
+
+  for (const gameweek of pendingGameweeks) {
+    try {
+      const fixtureIds = (gameweek.fixtures || []).map(String);
+      if (!fixtureIds.length) continue;
+      const fixtures = await Fixture.find({ _id: { $in: fixtureIds } }).select("match").lean().exec();
+      if (fixtures.length !== fixtureIds.length || fixtures.some((fixture) => !fixture.match)) continue;
+      const matchIds = fixtures.map((fixture) => fixture.match);
+      const matches = await Match.find({ _id: { $in: matchIds } }).select("_id fulltime").lean().exec();
+      if (matches.length !== matchIds.length || matches.some((match) => !match.fulltime)) continue;
+
+      for (const match of matches) {
+        await computePointsForMatch(match._id, { deferAutoSubs: true });
+      }
+      const finalized = await applyAutomaticBenchSubs(activeCompetition._id, gameweek.number);
+      if (finalized) gameweeksFinalized++;
+    } catch (error) {
+      failed++;
+      console.error(`[fantasyAutoSubs] Recovery failed for GW ${gameweek.number}:`, error?.message || error);
+    }
+  }
+
+  return {
+    competitionId: String(activeCompetition._id),
+    gameweeksChecked: pendingGameweeks.length,
+    gameweeksFinalized,
+    failed,
+  };
 }
 
 /**
@@ -1250,7 +1366,7 @@ async function applyAutomaticBenchSubs(competitionId, gameweekNumber, session) {
  *
  * Returns an object with summary info on success.
  */
-export async function computePointsForMatch(matchId) {
+export async function computePointsForMatch(matchId, { deferAutoSubs = false } = {}) {
   if (!matchId) throw new Error("matchId required");
 
   const session = await mongoose.startSession();
@@ -1272,13 +1388,14 @@ export async function computePointsForMatch(matchId) {
     const homeTeamId = match.homeTeam ? String(match.homeTeam._id) : null;
     const awayTeamId = match.awayTeam ? String(match.awayTeam._id) : null;
 
-    // Match participation records are more reliable than a player's current
-    // club when scoring historical fixtures (for example, after a transfer).
+    // Attribute performance to the club that actually played this fixture.
+    // A player's current club can change later, so it must not rewrite the
+    // result or clean-sheet points for an earlier match.
     const matchTeamByPlayer = new Map();
     const markMatchTeam = (playerId, teamId) => {
       const playerKey = playerId ? String(playerId?._id || playerId) : null;
       const teamKey = teamId ? String(teamId?._id || teamId) : null;
-      if (playerKey && (teamKey === homeTeamId || teamKey === awayTeamId)) {
+      if (playerKey && !matchTeamByPlayer.has(playerKey) && (teamKey === homeTeamId || teamKey === awayTeamId)) {
         matchTeamByPlayer.set(playerKey, teamKey);
       }
     };
@@ -1290,7 +1407,8 @@ export async function computePointsForMatch(matchId) {
     }
     for (const goal of match.goals || []) {
       const goalTeamId = goal.team ? String(goal.team?._id || goal.team) : null;
-      for (const playerId of [goal.scorer, goal.assist]) markMatchTeam(playerId, goalTeamId);
+      markMatchTeam(goal.scorer, goalTeamId);
+      markMatchTeam(goal.assist, goalTeamId);
       const ownGoalTeamId = goalTeamId === homeTeamId ? awayTeamId : goalTeamId === awayTeamId ? homeTeamId : null;
       markMatchTeam(goal.ownBy, ownGoalTeamId);
     }
@@ -1348,13 +1466,13 @@ export async function computePointsForMatch(matchId) {
         perfByPlayer[id] = perfByPlayer[id] || { goals: 0, assists: 0, yellowCards: 0, redCard: false, manOfTheMatch: false, started: false, subOn: false };
         perfByPlayer[id].subOn = true;
       }
-      // If substitution has playerOut, ensure they exist in perf map (they probably do from lineups)
+      // A playerOut is not proof of appearance by itself: malformed match data
+      // can name someone who never started and never came on. A true starter
+      // is already marked above, and a substitute who later goes off is already
+      // recorded as playerIn earlier in the substitution list.
       if (s.playerOut) {
         const id = String(s.playerOut);
         perfByPlayer[id] = perfByPlayer[id] || { goals: 0, assists: 0, yellowCards: 0, redCard: false, manOfTheMatch: false, started: false, subOn: false };
-        // Even if the starting XI was omitted, being subbed off proves the
-        // player appeared. A listed starter still receives the starter value.
-        perfByPlayer[id].subOn = true;
       }
     });
 
@@ -1410,7 +1528,7 @@ export async function computePointsForMatch(matchId) {
       }
       await session.commitTransaction();
       session.endSession();
-      await applyAutomaticBenchSubs(fixtureCompetitionId, gameweekNumber);
+      if (!deferAutoSubs) await applyAutomaticBenchSubs(fixtureCompetitionId, gameweekNumber);
       return { success: true, players: 0, gameweekNumber };
     }
 
@@ -1418,6 +1536,11 @@ export async function computePointsForMatch(matchId) {
     const players = await Player.find({ _id: { $in: playerIds } }).populate("team").lean().exec();
     const playerMap = {};
     players.forEach((p) => { playerMap[String(p._id)] = p; });
+
+    // Preserve the established team result points: win +3, draw +2, loss +1.
+    const outcomeByTeam = {};
+    if (homeTeamId) outcomeByTeam[homeTeamId] = homeScore > awayScore ? "win" : homeScore === awayScore ? "draw" : "loss";
+    if (awayTeamId) outcomeByTeam[awayTeamId] = awayScore > homeScore ? "win" : awayScore === homeScore ? "draw" : "loss";
 
     // compute points per player
     const playerPoints = {};
@@ -1438,11 +1561,14 @@ export async function computePointsForMatch(matchId) {
       const currentTeamId = p.team ? String(p.team._id ?? p.team) : null;
       const playerTeamId = matchTeamByPlayer.get(pid)
         || (currentTeamId === homeTeamId || currentTeamId === awayTeamId ? currentTeamId : null);
-      let conceded = null;
-      if (playerTeamId === homeTeamId) conceded = awayScore;
-      else if (playerTeamId === awayTeamId) conceded = homeScore;
+      let conceded = 0;
+      if (playerTeamId) {
+        if (playerTeamId === homeTeamId) conceded = awayScore;
+        else if (playerTeamId === awayTeamId) conceded = homeScore;
+      }
 
-      const pts = calculatePlayerMatchPoints(perf, posCat, conceded, perf.started, perf.subOn);
+      const teamOutcome = playerTeamId ? outcomeByTeam[playerTeamId] ?? null : null;
+      const pts = calculatePlayerMatchPoints(perf, posCat, conceded, perf.started, perf.subOn, teamOutcome);
       playerPoints[pid] = pts;
     }
 
@@ -1481,6 +1607,7 @@ export async function computePointsForMatch(matchId) {
     // who are no longer in the team's current roster after later transfers.
     const fTeams = await FantasyTeam.find(fixtureCompetitionId ? { competitionId: fixtureCompetitionId } : { competitionId: null }).session(session).exec();
     const matchFantasyTeamPoints = {};
+    const fantasyTeamBulkOps = [];
 
     for (const ft of fTeams) {
       // skip teams not active for that GW
@@ -1554,14 +1681,23 @@ export async function computePointsForMatch(matchId) {
         console.warn("snapshot write issue (non-fatal):", snapErr);
       }
 
-      if (typeof ft.markModified === "function") {
-        ft.markModified("matchPoints");
-        ft.markModified("gameweekPoints");
-        ft.markModified("lineupSnapshots");
-      }
-
-      await ft.save({ session });
+      fantasyTeamBulkOps.push({
+        updateOne: {
+          filter: { _id: ft._id },
+          update: {
+            $set: {
+              matchPoints: mapToPlainObject(ft.matchPoints),
+              gameweekPoints: mapToPlainObject(ft.gameweekPoints),
+              points: Number(ft.points || 0),
+              lineupSnapshots: mapToPlainObject(ft.lineupSnapshots),
+            },
+          },
+        },
+      });
       matchFantasyTeamPoints[String(ft._id)] = Number(teamTotalForMatch || 0);
+    }
+    if (fantasyTeamBulkOps.length) {
+      await FantasyTeam.bulkWrite(fantasyTeamBulkOps, { session, ordered: true });
     }
 
     // Update match doc with fantasy processing info
@@ -1576,7 +1712,7 @@ export async function computePointsForMatch(matchId) {
     // Automatic substitutions touch every completed match and fantasy team in
     // this gameweek. Run them after the match scoring transaction commits so a
     // large gameweek cannot abort the core player/team points transaction.
-    await applyAutomaticBenchSubs(fixtureCompetitionId, gameweekNumber);
+    if (!deferAutoSubs) await applyAutomaticBenchSubs(fixtureCompetitionId, gameweekNumber);
 
     return { success: true, playerPointsCount: Object.keys(playerPoints).length, matchFantasyTeamPoints, gameweekNumber };
   } catch (err) {

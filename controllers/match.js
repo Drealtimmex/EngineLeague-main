@@ -5,7 +5,7 @@ import Gameweek from "../models/Gameweek.js";
 import Fixture from "../models/Fixtures.js"
 import Team from "../models/Team.js";
 import FantasyTeam from "../models/Felteam.js";
-import { computePointsForMatch } from "./fantasy.js";
+import { computePointsForMatch, invalidateFantasyGameweekAutoSubs } from "./fantasy.js";
 
 import Player from "../models/Player.js" // Import User model if not already imported
 import { createError } from "../error.js";
@@ -272,6 +272,11 @@ export const revertMatchFulltime = async (req, res, next) => {
     session.endSession();
 
     if (fantasyResult.revertedGameweek && fantasyResult.competitionId) {
+      try {
+        await invalidateFantasyGameweekAutoSubs(fantasyResult.competitionId, fantasyResult.revertedGameweek);
+      } catch (error) {
+        console.error("Error invalidating fantasy auto-subs after full-time revert:", error?.message || error);
+      }
       const fixtureRows = await Fixture.find({ competitionId: fantasyResult.competitionId }).populate("gameweek", "number").select("match gameweek").lean().exec();
       const replayIds = fixtureRows.filter((row) => Number(row.gameweek?.number) === fantasyResult.revertedGameweek && row.match && String(row.match) !== String(match._id)).map((row) => row.match);
       const replayMatches = await Match.find({ _id: { $in: replayIds }, fulltime: true }).select("_id").lean().exec();

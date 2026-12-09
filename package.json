@@ -8,7 +8,9 @@
     "test": "echo \"Error: no test specified\" && exit 1",
     "start": "node server.js",
     "dev": "nodemon server.js",
-    "audit:fantasy": "node scripts/auditFantasyPoints.js"
+    "audit:fantasy": "node scripts/auditFantasyPoints.js",
+    "fantasy:recalculate": "node scripts/recalculateFantasyCompetition.js",
+    "fantasy:rebuild-totals": "node scripts/rebuildFantasyCompetitionTotals.js"
   },
   "author": "",
   "license": "ISC",

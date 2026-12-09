@@ -4,6 +4,7 @@ import Match from "../../models/Match.js";
 import Player from "../../models/Player.js";
 import mongoose from "mongoose";
 import Team from "../../models/Team.js";
+import { reconcilePendingFantasyGameweeks } from "../fantasy.js";
 
 /**
  * Price change rules (interpreted & implemented):
@@ -209,3 +210,27 @@ cron.schedule("*/5 * * * *", async () => {
     console.error("[playerPriceUpdater] Cron error:", err);
   }
 });
+
+// Hourly recovery for completed gameweeks whose auto-sub finalization did not
+// finish (for example, a transient database error during the full-time update).
+// The persisted gameweek marker means a successfully resolved round is skipped
+// on later sweeps. The normal match full-time/recalculate path still runs at once.
+let fantasyRecoveryRunning = false;
+async function runFantasyRecovery() {
+  if (fantasyRecoveryRunning) return;
+  fantasyRecoveryRunning = true;
+  try {
+    const result = await reconcilePendingFantasyGameweeks();
+    if (result.gameweeksFinalized || result.failed) {
+      console.log("[fantasyAutoSubs] Recovery sweep:", result);
+    }
+  } catch (error) {
+    console.error("[fantasyAutoSubs] Recovery sweep failed:", error?.message || error);
+  } finally {
+    fantasyRecoveryRunning = false;
+  }
+}
+
+cron.schedule("0 * * * *", runFantasyRecovery);
+// Cover gameweeks that were already completed before this process started.
+setTimeout(runFantasyRecovery, 30_000);

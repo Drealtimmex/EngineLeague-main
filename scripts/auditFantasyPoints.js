@@ -35,6 +35,18 @@ function normalizePositionCategory(pos) {
   return "MID";
 }
 
+// Match the production scorer's original position mapping exactly. Keep the
+// broader normalizer above for formation and automatic-substitution rules.
+function scoringPositionCategory(pos) {
+  let category = "MID";
+  const value = String(pos || "").toUpperCase();
+  if (value === "GK") category = "GK";
+  else if (["CB", "LB", "RB", "LWB", "RWB"].some((item) => value.includes(item))) category = "DEF";
+  else if (["CM", "DM", "AM", "LM", "RM"].some((item) => value.includes(item))) category = "MID";
+  else if (["ST", "CF", "FW", "LW", "RW"].some((item) => value.includes(item))) category = "FWD";
+  return category;
+}
+
 function getMapValue(mapLike, key) {
   if (!mapLike) return null;
   if (typeof mapLike.get === "function") return mapLike.get(String(key)) || null;
@@ -111,7 +123,6 @@ function buildPerfByPlayer(match) {
   for (const id of match.lineups?.away || []) ensure(id).started = true;
   for (const sub of match.substitutions || []) {
     if (sub.playerIn) ensure(sub.playerIn).subOn = true;
-    if (sub.playerOut) ensure(sub.playerOut).subOn = true;
   }
 
   for (const perf of Object.values(perfByPlayer)) {
@@ -181,7 +192,9 @@ function resolveStartingLineup(team, gameweekNumber, played, playerPosition) {
     const replacement = candidates.find((inId) => {
       const inCategory = category(inId);
       if (outCategory === "GK" || inCategory === "GK") return outCategory === "GK" && inCategory === "GK";
-      const next = { ...counts, [outCategory]: counts[outCategory] - 1, [inCategory]: counts[inCategory] + 1 };
+      const next = { ...counts };
+      next[outCategory]--;
+      next[inCategory]++;
       return next.DEF >= 3 && next.DEF <= 5 && next.MID >= 3 && next.MID <= 5 && next.FWD >= 1 && next.FWD <= 3;
     });
     if (!replacement) continue;
@@ -208,13 +221,16 @@ async function main() {
   const fix = process.argv.includes("--fix");
   const gameweekFilter = argValue("--gameweek");
   const teamFilter = argValue("--team");
+  const competitionFilter = argValue("--competition-id");
 
   await mongoose.connect(process.env.DB_CONNECTION);
 
   const matchQuery = { fulltime: true };
   if (gameweekFilter) matchQuery.gameweek = Number(gameweekFilter);
   const matches = await Match.find(matchQuery).populate("homeTeam", "_id").populate("awayTeam", "_id").lean().exec();
-  const teams = await FantasyTeam.find(teamFilter ? { _id: teamFilter } : {}).exec();
+  const teamQuery = teamFilter ? { _id: teamFilter } : {};
+  if (competitionFilter) teamQuery.competitionId = competitionFilter;
+  const teams = await FantasyTeam.find(teamQuery).exec();
 
   const expectedByTeam = new Map();
   const auditedMatchIds = new Set();
@@ -230,6 +246,7 @@ async function main() {
   for (const match of matches) {
     const context = await getMatchContext(match);
     if (!context || (gameweekFilter && Number(gameweekFilter) !== Number(context.number))) continue;
+    if (competitionFilter && String(context.competitionId || "") !== String(competitionFilter)) continue;
     matchContexts.push({ match, ...context });
   }
 
@@ -252,7 +269,7 @@ async function main() {
     const markPlayed = (value) => { if (value) played.add(toIdString(value)); };
     for (const gwMatch of gwMatches) {
       for (const id of [...(gwMatch.lineups?.home || []), ...(gwMatch.lineups?.away || [])]) markPlayed(id);
-      for (const sub of gwMatch.substitutions || []) { markPlayed(sub.playerIn); markPlayed(sub.playerOut); }
+      for (const sub of gwMatch.substitutions || []) markPlayed(sub.playerIn);
       for (const goal of gwMatch.goals || []) for (const id of [goal.scorer, goal.assist, goal.ownBy]) markPlayed(id);
       for (const card of gwMatch.cards || []) markPlayed(card.player);
       markPlayed(gwMatch.manOftheMatch);
@@ -262,6 +279,7 @@ async function main() {
     return state;
   };
 
+  const issues = [];
   for (const { match, number: gameweekNumber, competitionId, gameweek } of matchContexts) {
     if (gameweekNumber == null) continue;
 
@@ -275,33 +293,60 @@ async function main() {
     const awayTeamId = toIdString(match.awayTeam);
     const homeScore = asNumber(match.homeScore);
     const awayScore = asNumber(match.awayScore);
-
-    const perfByPlayer = buildPerfByPlayer(match);
-    const playerIds = Object.keys(perfByPlayer);
-    const playerDocs = await Player.find({ _id: { $in: playerIds } }).populate("team").lean().exec();
-    const playerMap = Object.fromEntries(playerDocs.map((player) => [String(player._id), player]));
-
     const matchTeamByPlayer = new Map();
     const markMatchTeam = (playerId, teamId) => {
       const playerKey = toIdString(playerId);
       const teamKey = toIdString(teamId);
-      if (playerKey && (teamKey === homeTeamId || teamKey === awayTeamId)) matchTeamByPlayer.set(playerKey, teamKey);
+      if (playerKey && !matchTeamByPlayer.has(playerKey) && (teamKey === homeTeamId || teamKey === awayTeamId)) {
+        matchTeamByPlayer.set(playerKey, teamKey);
+      }
     };
     for (const playerId of match.lineups?.home || []) markMatchTeam(playerId, homeTeamId);
     for (const playerId of match.lineups?.away || []) markMatchTeam(playerId, awayTeamId);
-    for (const playerId of match.bench?.home || []) markMatchTeam(playerId, homeTeamId);
-    for (const playerId of match.bench?.away || []) markMatchTeam(playerId, awayTeamId);
     for (const sub of match.substitutions || []) {
       markMatchTeam(sub.playerIn, sub.team);
       markMatchTeam(sub.playerOut, sub.team);
     }
     for (const goal of match.goals || []) {
-      const scoringTeam = toIdString(goal.team);
-      markMatchTeam(goal.scorer, scoringTeam);
-      markMatchTeam(goal.assist, scoringTeam);
-      markMatchTeam(goal.ownBy, scoringTeam === homeTeamId ? awayTeamId : scoringTeam === awayTeamId ? homeTeamId : null);
+      const goalTeamId = toIdString(goal.team);
+      markMatchTeam(goal.scorer, goalTeamId);
+      markMatchTeam(goal.assist, goalTeamId);
+      const ownGoalTeamId = goalTeamId === homeTeamId ? awayTeamId : goalTeamId === awayTeamId ? homeTeamId : null;
+      markMatchTeam(goal.ownBy, ownGoalTeamId);
     }
     for (const card of match.cards || []) markMatchTeam(card.player, card.team);
+    const outcomeByTeam = {};
+    if (homeTeamId) outcomeByTeam[homeTeamId] = homeScore > awayScore ? "win" : homeScore === awayScore ? "draw" : "loss";
+    if (awayTeamId) outcomeByTeam[awayTeamId] = awayScore > homeScore ? "win" : awayScore === homeScore ? "draw" : "loss";
+
+    const perfByPlayer = buildPerfByPlayer(match);
+    const playersWithStoredMatchStats = await Player.find({ "fantasyStats.match": match._id })
+      .select("name fantasyStats")
+      .lean()
+      .exec();
+    // Production recalculation writes removed/corrected prior stats back to 0.
+    // Include those previously-scored players in the replay so zero-valued
+    // contributors are compared consistently too.
+    for (const player of playersWithStoredMatchStats) {
+      const playerId = String(player._id);
+      if (!perfByPlayer[playerId]) {
+        perfByPlayer[playerId] = { goals: 0, assists: 0, yellowCards: 0, redCard: false, manOfTheMatch: false, started: false, subOn: false };
+      }
+    }
+    const playerIds = Object.keys(perfByPlayer);
+    const playerDocs = await Player.find({ _id: { $in: playerIds } }).populate("team").lean().exec();
+    const playerMap = Object.fromEntries(playerDocs.map((player) => [String(player._id), player]));
+    for (const player of playersWithStoredMatchStats) {
+      const matchingStats = (player.fantasyStats || []).filter((stat) => toIdString(stat.match) === matchId);
+      const playerId = String(player._id);
+      if (matchingStats.length > 1) {
+        issues.push({ teamId: null, type: "duplicate-player-match-stat", matchId, playerId, rows: matchingStats.length });
+      }
+      const performance = perfByPlayer[playerId];
+      if (asNumber(matchingStats[0]?.points) !== 0 && !performance?.started && !performance?.subOn) {
+        issues.push({ teamId: null, type: "unplayed-player-stat", matchId, playerId, points: asNumber(matchingStats[0]?.points) });
+      }
+    }
 
     const playerPoints = {};
     for (const pid of playerIds) {
@@ -311,13 +356,19 @@ async function main() {
       const currentTeamId = toIdString(player.team);
       const playerTeamId = matchTeamByPlayer.get(pid)
         || (currentTeamId === homeTeamId || currentTeamId === awayTeamId ? currentTeamId : null);
-      const conceded = playerTeamId === homeTeamId ? awayScore : playerTeamId === awayTeamId ? homeScore : null;
+      let conceded = 0;
+      if (playerTeamId) {
+        if (playerTeamId === homeTeamId) conceded = awayScore;
+        else if (playerTeamId === awayTeamId) conceded = homeScore;
+      }
+      const teamOutcome = playerTeamId ? outcomeByTeam[playerTeamId] ?? null : null;
       playerPoints[pid] = calculatePlayerMatchPoints(
         perf,
-        normalizePositionCategory(player.position),
+        scoringPositionCategory(player.position),
         conceded,
         perf.started,
-        perf.subOn
+        perf.subOn,
+        teamOutcome
       );
     }
 
@@ -377,7 +428,6 @@ async function main() {
     }
   }
 
-  const issues = [];
   for (const team of teams) {
     const teamId = String(team._id);
     const expected = expectedByTeam.get(teamId);
@@ -393,6 +443,34 @@ async function main() {
       if (asNumber(actual) !== asNumber(expectedMatch)) {
         issues.push({ teamId, type: "match", matchId, actual: asNumber(actual), expected: asNumber(expectedMatch) });
       }
+      const actualEntry = actualMatchPoints[matchId];
+      if (Array.isArray(actualEntry?.contributors)) {
+        const contributionTotal = actualEntry.contributors.reduce((sum, contribution) =>
+          sum + asNumber(contribution?.countedPoints ?? contribution?.points), 0);
+        if (contributionTotal !== asNumber(actualEntry.points)) {
+          issues.push({ teamId, type: "contributor-sum", matchId, storedTotal: asNumber(actualEntry.points), contributionTotal });
+        }
+        const expectedContributors = new Map((expected.matchPoints[matchId]?.contributors || [])
+          .map((contribution) => [toIdString(contribution.playerId), contribution]));
+        const actualContributors = new Map(actualEntry.contributors
+          .map((contribution) => [toIdString(contribution.playerId), contribution]));
+        for (const playerId of new Set([...expectedContributors.keys(), ...actualContributors.keys()])) {
+          const expectedPlayer = expectedContributors.get(playerId);
+          const actualPlayer = actualContributors.get(playerId);
+          if (!expectedPlayer || !actualPlayer
+            || asNumber(actualPlayer.countedPoints ?? actualPlayer.points) !== asNumber(expectedPlayer.countedPoints)
+            || asNumber(actualPlayer.points) !== asNumber(expectedPlayer.points)) {
+            issues.push({
+              teamId,
+              type: "player-contribution",
+              matchId,
+              playerId,
+              actual: actualPlayer ? { points: asNumber(actualPlayer.points), countedPoints: asNumber(actualPlayer.countedPoints ?? actualPlayer.points) } : null,
+              expected: expectedPlayer ? { points: asNumber(expectedPlayer.points), countedPoints: asNumber(expectedPlayer.countedPoints) } : null,
+            });
+          }
+        }
+      }
     }
 
     for (const gwKey of auditedGameweeks) {
@@ -404,6 +482,25 @@ async function main() {
       if (asNumber(actual) !== asNumber(expectedGw)) {
         issues.push({ teamId, type: "gameweek", gameweek: gw, actual: asNumber(actual), expected: asNumber(expectedGw) });
       }
+    }
+
+    const matchPointsByGw = {};
+    for (const entry of Object.values(actualMatchPoints)) {
+      if (entry?.gameweek == null) continue;
+      const key = String(entry.gameweek);
+      matchPointsByGw[key] = asNumber(matchPointsByGw[key]) + asNumber(entry.points);
+    }
+    for (const gwKey of auditedGameweeks) {
+      const [competitionKey, gw] = gwKey.split(":");
+      const teamCompetitionId = toIdString(team.competitionId);
+      if ((competitionKey !== "none" && teamCompetitionId !== competitionKey) || (competitionKey === "none" && teamCompetitionId)) continue;
+      if (asNumber(actualGameweekPoints[gw]) !== asNumber(matchPointsByGw[gw])) {
+        issues.push({ teamId, type: "gameweek-match-sum", gameweek: gw, gameweekTotal: asNumber(actualGameweekPoints[gw]), matchSum: asNumber(matchPointsByGw[gw]) });
+      }
+    }
+    const sumOfGameweeks = Object.values(actualGameweekPoints).reduce((sum, value) => sum + asNumber(value), 0);
+    if (asNumber(team.points) !== sumOfGameweeks) {
+      issues.push({ teamId, type: "season-total", storedTotal: asNumber(team.points), gameweekSum: sumOfGameweeks });
     }
 
     if (fix) {
@@ -432,14 +529,19 @@ async function main() {
     }
   }
 
+  const issueCountsByType = issues.reduce((counts, issue) => {
+    counts[issue.type] = (counts[issue.type] || 0) + 1;
+    return counts;
+  }, {});
   console.log(JSON.stringify({
     success: true,
     fixed: fix,
     matchesAudited: auditedMatchIds.size,
     teamsAudited: teams.length,
     issueCount: issues.length,
-    issues: issues.slice(0, 200),
-    truncated: issues.length > 200,
+    issueCountsByType,
+    issues: issues.slice(0, 50),
+    truncated: issues.length > 50,
   }, null, 2));
 
   await mongoose.disconnect();
