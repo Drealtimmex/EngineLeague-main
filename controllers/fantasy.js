@@ -161,6 +161,29 @@ function setMapValue(mapLike, key, value) {
   return { ...(mapLike || {}), [String(key)]: value };
 }
 
+// Match entries are the source of truth. Always replace the full GW summary so
+// corrected/reverted matches cannot leave stale values in a prior GW bucket.
+function rebuildFantasyTeamTotals(teamDoc) {
+  const entries = teamDoc.matchPoints && typeof teamDoc.matchPoints.entries === "function"
+    ? Array.from(teamDoc.matchPoints.entries())
+    : Object.entries(teamDoc.matchPoints || {});
+  const byGameweek = {};
+  for (const [, entry] of entries) {
+    const gw = Number(entry?.gameweek);
+    if (!Number.isInteger(gw) || gw < 1) continue;
+    byGameweek[String(gw)] = (byGameweek[String(gw)] || 0) + (Number(entry?.points) || 0);
+  }
+  const total = Object.values(byGameweek).reduce((sum, points) => sum + points, 0);
+  if (teamDoc.gameweekPoints && typeof teamDoc.gameweekPoints.set === "function") {
+    teamDoc.gameweekPoints.clear?.();
+    for (const [gw, points] of Object.entries(byGameweek)) teamDoc.gameweekPoints.set(gw, points);
+  } else {
+    teamDoc.gameweekPoints = byGameweek;
+  }
+  teamDoc.points = total;
+  return { byGameweek, total };
+}
+
 function getCurrentSquadIds(teamDoc) {
   return (teamDoc.players || [])
     .map((entry) => toIdString(entry?.player))
@@ -1116,6 +1139,9 @@ async function applyAutomaticBenchSubs(competitionId, gameweekNumber, session) {
   for (const match of matches) {
     for (const id of [...(match.lineups?.home || []), ...(match.lineups?.away || [])]) played.add(String(id));
     for (const sub of match.substitutions || []) if (sub.playerIn) played.add(String(sub.playerIn));
+    for (const goal of match.goals || []) for (const id of [goal.scorer, goal.assist, goal.ownBy]) if (id) played.add(String(id));
+    for (const card of match.cards || []) if (card.player) played.add(String(card.player));
+    if (match.manOftheMatch) played.add(String(match.manOftheMatch));
   }
   const stats = await Player.find({ "fantasyStats.match": { $in: matchIds } }).session(session).select("position fantasyStats").lean();
   const playerById = new Map(stats.map((p) => [String(p._id), p]));
@@ -1207,10 +1233,7 @@ async function applyAutomaticBenchSubs(competitionId, gameweekNumber, session) {
     }
 
     team.matchPoints = matchPoints;
-    const gwTotal = Object.values(matchPoints).filter((v) => Number(v?.gameweek) === Number(gameweekNumber)).reduce((sum, v) => sum + Number(v?.points || 0), 0);
-    if (typeof team.gameweekPoints?.set === "function") team.gameweekPoints.set(String(gameweekNumber), gwTotal);
-    else team.gameweekPoints = { ...(team.gameweekPoints || {}), [String(gameweekNumber)]: gwTotal };
-    team.points = Object.values(matchPoints).reduce((sum, v) => sum + Number(v?.points || 0), 0);
+    rebuildFantasyTeamTotals(team);
     team.lineupSnapshots = setMapValue(team.lineupSnapshots, gameweekNumber, {
       ...storedSnapshot, squad, resolvedStarting,
       resolvedCaptain: effectiveCaptain ? String(effectiveCaptain) : null,
@@ -1501,43 +1524,7 @@ export async function computePointsForMatch(matchId) {
         ft.matchPoints[matchKey] = matchPointEntry;
       }
 
-      // Recompute gameweekPoints aggregator
-      const newGwTotals = {};
-      if (ft.matchPoints && typeof ft.matchPoints.entries === "function") {
-        for (const [, val] of ft.matchPoints.entries()) {
-          const gwKey = val && val.gameweek != null ? String(val.gameweek) : "null";
-          newGwTotals[gwKey] = (newGwTotals[gwKey] || 0) + Number(val.points || 0);
-        }
-      } else {
-        for (const mId of Object.keys(ft.matchPoints || {})) {
-          const val = ft.matchPoints[mId];
-          const gwKey = val && val.gameweek != null ? String(val.gameweek) : "null";
-          newGwTotals[gwKey] = (newGwTotals[gwKey] || 0) + Number(val.points || 0);
-        }
-      }
-
-      if (!ft.gameweekPoints) ft.gameweekPoints = {};
-      if (typeof ft.gameweekPoints.set === "function") {
-        for (const k of Object.keys(newGwTotals)) {
-          if (k === "null") continue;
-          ft.gameweekPoints.set(String(Number(k)), Number(newGwTotals[k] || 0));
-        }
-      } else {
-        ft.gameweekPoints = ft.gameweekPoints || {};
-        for (const k of Object.keys(newGwTotals)) {
-          if (k === "null") continue;
-          ft.gameweekPoints[String(Number(k))] = Number(newGwTotals[k] || 0);
-        }
-      }
-
-      // recompute total points
-      let recomputedTotal = 0;
-      if (ft.gameweekPoints && typeof ft.gameweekPoints.entries === "function") {
-        for (const [, v] of ft.gameweekPoints.entries()) recomputedTotal += Number(v || 0);
-      } else {
-        for (const k of Object.keys(ft.gameweekPoints || {})) recomputedTotal += Number(ft.gameweekPoints[k] || 0);
-      }
-      ft.points = recomputedTotal;
+      rebuildFantasyTeamTotals(ft);
 
       // create lineup snapshot for this gameweek if not present and if current starting XI has 11 players
       try {
