@@ -212,41 +212,47 @@ function buildLineupSnapshot(teamDoc, startingIds, captain, viceCaptain, isDefau
   };
 }
 
+function getLatestPreviousGwSnapshot(teamDoc, gameweekNumber) {
+  if (gameweekNumber == null) return null;
+  const entries = teamDoc.lineupSnapshots && typeof teamDoc.lineupSnapshots.entries === "function"
+    ? Array.from(teamDoc.lineupSnapshots.entries())
+    : Object.entries(teamDoc.lineupSnapshots || {});
+  return entries
+    .filter(([key, value]) => /^\d+$/.test(String(key)) && Number(key) < Number(gameweekNumber) && value)
+    .sort(([a], [b]) => Number(b) - Number(a))[0]?.[1] || null;
+}
+
+function getStoredSnapshotForGw(teamDoc, gameweekNumber) {
+  return getMapValue(teamDoc.lineupSnapshots, String(gameweekNumber))
+    || getLatestPreviousGwSnapshot(teamDoc, gameweekNumber)
+    || getMapValue(teamDoc.lineupSnapshots, "default")
+    || {};
+}
+
 function getFantasyTeamGwSnapshot(teamDoc, gameweekNumber) {
   const gwKey = gameweekNumber != null ? String(gameweekNumber) : null;
   const gwSnapshot = gwKey ? getMapValue(teamDoc.lineupSnapshots, gwKey) : null;
-  const defaultSnapshot = getMapValue(teamDoc.lineupSnapshots, "default");
   // If a manager does not submit a new lineup for this gameweek, carry forward
   // their most recent saved gameweek lineup. The default snapshot is only the
   // fallback before any gameweek lineup exists.
-  const snapshotEntries = teamDoc.lineupSnapshots && typeof teamDoc.lineupSnapshots.entries === "function"
-    ? Array.from(teamDoc.lineupSnapshots.entries())
-    : Object.entries(teamDoc.lineupSnapshots || {});
-  const previousSnapshot = gwKey
-    ? snapshotEntries
-      .filter(([key, value]) => /^\d+$/.test(String(key)) && Number(key) < Number(gwKey) && value)
-      .sort(([a], [b]) => Number(b) - Number(a))[0]?.[1]
-    : null;
-  const snapshot = gwSnapshot || previousSnapshot || defaultSnapshot || {};
+  const snapshot = gwSnapshot || getLatestPreviousGwSnapshot(teamDoc, gameweekNumber) || getMapValue(teamDoc.lineupSnapshots, "default") || {};
 
   const currentSquad = getCurrentSquadIds(teamDoc);
   const currentStarting = getCurrentStartingIds(teamDoc);
   const squad = Array.isArray(snapshot.squad) && snapshot.squad.length
     ? snapshot.squad.map(String)
     : currentSquad;
-  // Resolved auto-subs are specific to the gameweek they were calculated for;
-  // carry forward the manager's saved XI, not last week's auto-sub result.
-  const effectiveStarting = gwSnapshot && snapshot.resolvedStarting?.length
-    ? snapshot.resolvedStarting
-    : snapshot.starting;
-  const starting = Array.isArray(effectiveStarting) && effectiveStarting.length
-    ? effectiveStarting.map(String)
+  // Always score from the manager's saved XI here. Auto-sub resolution is
+  // recomputed separately after every fixture in the gameweek is full-time;
+  // reusing a prior resolved XI here would leak substitutions after a revert.
+  const starting = Array.isArray(snapshot.starting) && snapshot.starting.length
+    ? snapshot.starting.map(String)
     : currentStarting;
 
   return {
     squad,
     starting,
-    captain: snapshot.resolvedCaptain ? String(snapshot.resolvedCaptain) : (snapshot.captain ? String(snapshot.captain) : (teamDoc.captain ? String(teamDoc.captain) : null)),
+    captain: snapshot.captain ? String(snapshot.captain) : (teamDoc.captain ? String(teamDoc.captain) : null),
     viceCaptain: snapshot.viceCaptain ? String(snapshot.viceCaptain) : (teamDoc.viceCaptain ? String(teamDoc.viceCaptain) : null),
   };
 }
@@ -1038,49 +1044,25 @@ export const getFantasyTeamByLoggedId = async (req, res, next) => {
 
 /**
  * Calculate points for a single player's performance in a match.
- * Rules used (based on your spec, adjustable):
- * - Appearance: 0 if did not play. If started => +5, if substitute came on => +2
- * - Goal by non-keeper: +4 each
- * - Assist: +3 each
- * - Man of the Match: +6
- * - Yellow card: -2 each
- * - Red card: -4 each
- * - Clean sheet: For GK and DEF only, +4 if their team concedes 0 goals (we will use -1 per conceded goal per your note: implement as -1 per conceded goal)
- *   You specified "-1 for every goal conceded" for defenders and keeper: we'll apply -1 per conceded goal to each defender & GK (this is harsher than typical FPL).
- * - Captain multiplier: x2
- *
- * IMPORTANT: These rules follow your written description. Adjust weights if you prefer FPL typical scoring.
+ * Match scoring: starter +2, substitute appearance +1; goals +6/+5/+4
+ * by goalkeeper/defender, midfielder, forward; assist +3; MOTM +3;
+ * yellow -1, red -3; clean sheet +4 for GK/DEF and +1 for MID.
+ * Team result does not grant extra points. Fantasy team selection applies
+ * captain/triple-captain multipliers and controls bench eligibility separately.
  */
-
-/**teP
- * Compute and distribute points when a match goes fulltime.
- * This function:
- * - looks up matchPerformances for the match,
- * - for each fantasy team that has players involved and whose team was effective for the relevant GW, adds points to their GW and to the team's total.
- *
- * NOTE: For efficiency in production you probably want incremental DB queries / bulk updates. This implementation is straightforward and correct.
- */
-// services/computePointsForMatch.js
-
-/**
- * Scoring rules.
- * Tweak this function to match your exact fantasy rules.
- * Returns integer points for a single player for the match.
-// services/computeFantasyPoints.js
 
 /**
  * calculatePlayerMatchPoints
  *
  * - perf: object containing goals, assists, cards, manOfTheMatch, started, subOn
  * - posCategory: "GK"|"DEF"|"MID"|"FWD"
- * - concededGoals: number (goals conceded by player's team)
+ * - concededGoals: number or null when the player's match team is unknown
  * - started: boolean
  * - subOn: boolean
- * - teamOutcome: "win" | "draw" | "loss" | null  (applies only if player played)
  *
  * Returns integer points (rounded)
  */
-export function calculatePlayerMatchPoints(perf = {}, posCategory = "MID", concededGoals = 0, started = false, subOn = false, teamOutcome = null) {
+export function calculatePlayerMatchPoints(perf = {}, posCategory = "MID", concededGoals = null, started = false, subOn = false) {
   // A player with no recorded start or substitute appearance must score zero,
   // even if an inconsistent match event references them.
   if (!started && !subOn) return 0;
@@ -1092,7 +1074,11 @@ export function calculatePlayerMatchPoints(perf = {}, posCategory = "MID", conce
   else if (subOn) pts += 1;
 
   // Goals
-  const goals = Number(perf.goals || 0);
+  const toNonNegativeCount = (value) => {
+    const numeric = Number(value);
+    return Number.isFinite(numeric) ? Math.max(0, Math.trunc(numeric)) : 0;
+  };
+  const goals = toNonNegativeCount(perf.goals);
   if (goals > 0) {
     if (posCategory === "GK" || posCategory === "DEF") pts += 6 * goals;
     else if (posCategory === "MID") pts += 5 * goals;
@@ -1100,25 +1086,20 @@ export function calculatePlayerMatchPoints(perf = {}, posCategory = "MID", conce
   }
 
   // Assists
-  pts += 3 * (Number(perf.assists || 0));
+  pts += 3 * toNonNegativeCount(perf.assists);
 
   // Man of the match
   if (perf.manOfTheMatch) pts += 3;
 
   // Cards
-  pts -= 1 * (Number(perf.yellowCards || 0));
+  pts -= toNonNegativeCount(perf.yellowCards);
   if (perf.redCard) pts -= 3;
 
   // Clean sheet
-  if ((started || subOn) && (posCategory === "GK" || posCategory === "DEF") && Number(concededGoals || 0) === 0) pts += 4;
-  if ((started || subOn) && posCategory === "MID" && Number(concededGoals || 0) === 0) pts += 1;
-
-  // Team outcome bonus (apply only if player played)
-  if ((started || subOn) && teamOutcome) {
-    if (teamOutcome === "win") pts += 3;
-    else if (teamOutcome === "draw") pts += 2;
-    else if (teamOutcome === "loss") pts += 1;
-  }
+  const hasKnownConcededGoals = concededGoals !== null && concededGoals !== undefined
+    && Number.isFinite(Number(concededGoals)) && Number(concededGoals) >= 0;
+  if ((started || subOn) && hasKnownConcededGoals && (posCategory === "GK" || posCategory === "DEF") && Number(concededGoals) === 0) pts += 4;
+  if ((started || subOn) && hasKnownConcededGoals && posCategory === "MID" && Number(concededGoals) === 0) pts += 1;
 
   return Math.round(pts);
 }
@@ -1140,12 +1121,18 @@ async function applyAutomaticBenchSubs(competitionId, gameweekNumber, session) {
   if (matches.length !== matchIds.length || matches.some((m) => !m.fulltime)) return;
 
   const played = new Set();
+  const markPlayed = (value) => {
+    if (value) played.add(String(value?._id || value));
+  };
   for (const match of matches) {
-    for (const id of [...(match.lineups?.home || []), ...(match.lineups?.away || [])]) played.add(String(id));
-    for (const sub of match.substitutions || []) if (sub.playerIn) played.add(String(sub.playerIn));
-    for (const goal of match.goals || []) for (const id of [goal.scorer, goal.assist, goal.ownBy]) if (id) played.add(String(id));
-    for (const card of match.cards || []) if (card.player) played.add(String(card.player));
-    if (match.manOftheMatch) played.add(String(match.manOftheMatch));
+    for (const id of [...(match.lineups?.home || []), ...(match.lineups?.away || [])]) markPlayed(id);
+    for (const sub of match.substitutions || []) {
+      markPlayed(sub.playerIn);
+      markPlayed(sub.playerOut);
+    }
+    for (const goal of match.goals || []) for (const id of [goal.scorer, goal.assist, goal.ownBy]) markPlayed(id);
+    for (const card of match.cards || []) markPlayed(card.player);
+    markPlayed(match.manOftheMatch);
   }
   const stats = await bindSession(Player.find({ "fantasyStats.match": { $in: matchIds } }), session).select("position fantasyStats").lean().exec();
   const playerById = new Map(stats.map((p) => [String(p._id), p]));
@@ -1165,7 +1152,7 @@ async function applyAutomaticBenchSubs(competitionId, gameweekNumber, session) {
   for (const player of allPlayerDocs) if (!playerById.has(String(player._id))) playerById.set(String(player._id), player);
   for (const team of fantasyTeams) {
     if (team.effectiveGameweek && team.effectiveGameweek > gameweekNumber) continue;
-    const rawStoredSnapshot = getMapValue(team.lineupSnapshots, String(gameweekNumber)) || getMapValue(team.lineupSnapshots, "default") || {};
+    const rawStoredSnapshot = getStoredSnapshotForGw(team, gameweekNumber);
     const storedSnapshot = rawStoredSnapshot?.toObject ? rawStoredSnapshot.toObject() : rawStoredSnapshot;
     const snapshot = getFantasyTeamGwSnapshot(team, gameweekNumber);
     if (snapshot.starting.length !== 11 || snapshot.squad.length !== 15) continue;
@@ -1285,6 +1272,30 @@ export async function computePointsForMatch(matchId) {
     const homeTeamId = match.homeTeam ? String(match.homeTeam._id) : null;
     const awayTeamId = match.awayTeam ? String(match.awayTeam._id) : null;
 
+    // Match participation records are more reliable than a player's current
+    // club when scoring historical fixtures (for example, after a transfer).
+    const matchTeamByPlayer = new Map();
+    const markMatchTeam = (playerId, teamId) => {
+      const playerKey = playerId ? String(playerId?._id || playerId) : null;
+      const teamKey = teamId ? String(teamId?._id || teamId) : null;
+      if (playerKey && (teamKey === homeTeamId || teamKey === awayTeamId)) {
+        matchTeamByPlayer.set(playerKey, teamKey);
+      }
+    };
+    for (const playerId of match.lineups?.home || []) markMatchTeam(playerId, homeTeamId);
+    for (const playerId of match.lineups?.away || []) markMatchTeam(playerId, awayTeamId);
+    for (const sub of match.substitutions || []) {
+      markMatchTeam(sub.playerIn, sub.team);
+      markMatchTeam(sub.playerOut, sub.team);
+    }
+    for (const goal of match.goals || []) {
+      const goalTeamId = goal.team ? String(goal.team?._id || goal.team) : null;
+      for (const playerId of [goal.scorer, goal.assist]) markMatchTeam(playerId, goalTeamId);
+      const ownGoalTeamId = goalTeamId === homeTeamId ? awayTeamId : goalTeamId === awayTeamId ? homeTeamId : null;
+      markMatchTeam(goal.ownBy, ownGoalTeamId);
+    }
+    for (const card of match.cards || []) markMatchTeam(card.player, card.team);
+
     // Build per-player perf map from match events
     const perfByPlayer = {};
     (match.goals || []).forEach((g) => {
@@ -1341,6 +1352,9 @@ export async function computePointsForMatch(matchId) {
       if (s.playerOut) {
         const id = String(s.playerOut);
         perfByPlayer[id] = perfByPlayer[id] || { goals: 0, assists: 0, yellowCards: 0, redCard: false, manOfTheMatch: false, started: false, subOn: false };
+        // Even if the starting XI was omitted, being subbed off proves the
+        // player appeared. A listed starter still receives the starter value.
+        perfByPlayer[id].subOn = true;
       }
     });
 
@@ -1405,19 +1419,6 @@ export async function computePointsForMatch(matchId) {
     const playerMap = {};
     players.forEach((p) => { playerMap[String(p._id)] = p; });
 
-    // Determine team outcome per team id: 'win'|'draw'|'loss'
-    const outcomeByTeam = {};
-    if (homeTeamId) {
-      if (homeScore > awayScore) outcomeByTeam[homeTeamId] = "win";
-      else if (homeScore === awayScore) outcomeByTeam[homeTeamId] = "draw";
-      else outcomeByTeam[homeTeamId] = "loss";
-    }
-    if (awayTeamId) {
-      if (awayScore > homeScore) outcomeByTeam[awayTeamId] = "win";
-      else if (awayScore === homeScore) outcomeByTeam[awayTeamId] = "draw";
-      else outcomeByTeam[awayTeamId] = "loss";
-    }
-
     // compute points per player
     const playerPoints = {};
     for (const pid of playerIds) {
@@ -1434,16 +1435,14 @@ export async function computePointsForMatch(matchId) {
       else if (["ST", "CF", "FW", "LW", "RW"].some(x => pos.includes(x))) posCat = "FWD";
 
       // conceded goals relative to player's team
-      const playerTeamId = p.team ? String(p.team._id ?? p.team) : null;
-      let conceded = 0;
-      if (playerTeamId) {
-        if (playerTeamId === homeTeamId) conceded = awayScore;
-        else if (playerTeamId === awayTeamId) conceded = homeScore;
-      }
+      const currentTeamId = p.team ? String(p.team._id ?? p.team) : null;
+      const playerTeamId = matchTeamByPlayer.get(pid)
+        || (currentTeamId === homeTeamId || currentTeamId === awayTeamId ? currentTeamId : null);
+      let conceded = null;
+      if (playerTeamId === homeTeamId) conceded = awayScore;
+      else if (playerTeamId === awayTeamId) conceded = homeScore;
 
-      const teamOutcome = playerTeamId ? outcomeByTeam[playerTeamId] ?? null : null;
-
-      const pts = calculatePlayerMatchPoints(perf, posCat, conceded, perf.started, perf.subOn, teamOutcome);
+      const pts = calculatePlayerMatchPoints(perf, posCat, conceded, perf.started, perf.subOn);
       playerPoints[pid] = pts;
     }
 

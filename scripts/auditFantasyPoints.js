@@ -5,11 +5,10 @@ import Fixture from "../models/Fixtures.js";
 import Gameweek from "../models/Gameweek.js";
 import Player from "../models/Player.js";
 import FantasyTeam from "../models/Felteam.js";
-import "../models/Team.js";
+import Team from "../models/Team.js";
+import { calculatePlayerMatchPoints } from "../controllers/fantasy.js";
 
 dotenv.config();
-
-const POWERUP_KEYS = ["wildcard", "benchBoost", "tripleCaptain"];
 
 function argValue(name) {
   const arg = process.argv.find((item) => item.startsWith(`${name}=`));
@@ -34,35 +33,6 @@ function normalizePositionCategory(pos) {
   if (["CM", "DM", "AM", "LM", "RM", "MID", "MF"].some((x) => q.includes(x))) return "MID";
   if (["ST", "CF", "LW", "RW", "FW", "FWD", "ATT"].some((x) => q.includes(x))) return "FWD";
   return "MID";
-}
-
-function calculatePlayerMatchPoints(perf = {}, posCategory = "MID", concededGoals = 0, started = false, subOn = false, teamOutcome = null) {
-  let pts = 0;
-  if (started) pts += 2;
-  else if (subOn) pts += 1;
-
-  const goals = asNumber(perf.goals);
-  if (goals > 0) {
-    if (posCategory === "GK" || posCategory === "DEF") pts += 6 * goals;
-    else if (posCategory === "MID") pts += 5 * goals;
-    else pts += 4 * goals;
-  }
-
-  pts += 3 * asNumber(perf.assists);
-  if (perf.manOfTheMatch) pts += 3;
-  pts -= asNumber(perf.yellowCards);
-  if (perf.redCard) pts -= 3;
-
-  if (started && (posCategory === "GK" || posCategory === "DEF") && asNumber(concededGoals) === 0) pts += 4;
-  if (started && posCategory === "MID" && asNumber(concededGoals) === 0) pts += 1;
-
-  if ((started || subOn) && teamOutcome) {
-    if (teamOutcome === "win") pts += 3;
-    else if (teamOutcome === "draw") pts += 2;
-    else if (teamOutcome === "loss") pts += 1;
-  }
-
-  return Math.round(pts);
 }
 
 function getMapValue(mapLike, key) {
@@ -90,8 +60,13 @@ function getCurrentStartingIds(teamDoc) {
 
 function getFantasyTeamGwSnapshot(teamDoc, gameweekNumber) {
   const gwSnapshot = gameweekNumber != null ? getMapValue(teamDoc.lineupSnapshots, String(gameweekNumber)) : null;
-  const defaultSnapshot = getMapValue(teamDoc.lineupSnapshots, "default");
-  const snapshot = gwSnapshot || defaultSnapshot || {};
+  const snapshots = teamDoc.lineupSnapshots && typeof teamDoc.lineupSnapshots.entries === "function"
+    ? Array.from(teamDoc.lineupSnapshots.entries())
+    : Object.entries(teamDoc.lineupSnapshots || {});
+  const previousSnapshot = snapshots
+    .filter(([key, value]) => /^\d+$/.test(String(key)) && Number(key) < Number(gameweekNumber) && value)
+    .sort(([a], [b]) => Number(b) - Number(a))[0]?.[1];
+  const snapshot = gwSnapshot || previousSnapshot || getMapValue(teamDoc.lineupSnapshots, "default") || {};
   const squad = Array.isArray(snapshot.squad) && snapshot.squad.length
     ? snapshot.squad.map(String)
     : getCurrentSquadIds(teamDoc);
@@ -136,23 +111,97 @@ function buildPerfByPlayer(match) {
   for (const id of match.lineups?.away || []) ensure(id).started = true;
   for (const sub of match.substitutions || []) {
     if (sub.playerIn) ensure(sub.playerIn).subOn = true;
-    if (sub.playerOut) ensure(sub.playerOut);
+    if (sub.playerOut) ensure(sub.playerOut).subOn = true;
+  }
+
+  for (const perf of Object.values(perfByPlayer)) {
+    if (!perf.started && !perf.subOn && (perf.goals || perf.assists || perf.yellowCards || perf.redCard || perf.manOfTheMatch)) {
+      perf.subOn = true;
+    }
   }
 
   return perfByPlayer;
 }
 
-async function getGameweekNumber(match) {
+async function getMatchContext(match) {
   const fixture = await Fixture.findOne({ match: match._id }).populate("gameweek").lean().exec();
-  if (fixture?.gameweek && typeof fixture.gameweek === "object" && fixture.gameweek.number != null) return Number(fixture.gameweek.number);
-  if (match.gameweek != null) return Number(match.gameweek);
-  const gwDoc = await Gameweek.findOne({ fixtures: match._id }).lean().exec();
-  if (gwDoc?.number != null) return Number(gwDoc.number);
-  if (match.date) {
-    const gwByDate = await Gameweek.findOne({ deadline: { $gt: new Date(match.date) } }).sort({ number: 1 }).lean().exec();
-    if (gwByDate?.number != null) return Number(gwByDate.number);
+  let gameweek = fixture?.gameweek && typeof fixture.gameweek === "object" ? fixture.gameweek : null;
+  if (!gameweek && fixture?.gameweek) gameweek = await Gameweek.findById(fixture.gameweek).lean().exec();
+  if (!gameweek && fixture?._id) gameweek = await Gameweek.findOne({ fixtures: fixture._id }).lean().exec();
+  let number = gameweek?.number ?? match.gameweek ?? null;
+  let competitionId = fixture?.competitionId || gameweek?.competitionId || null;
+  const homeTeam = await Team.findById(toIdString(match.homeTeam)).select("competitionId").lean().exec();
+  competitionId ||= homeTeam?.competitionId || null;
+  if (!gameweek && number != null && competitionId) {
+    gameweek = await Gameweek.findOne({ number: Number(number), competitionId }).lean().exec();
   }
-  return null;
+  if (number == null && match.date && competitionId) {
+    gameweek = await Gameweek.findOne({ competitionId, deadline: { $gt: new Date(match.date) } }).sort({ number: 1 }).lean().exec();
+    number = gameweek?.number ?? null;
+  }
+  return number == null ? null : { number: Number(number), competitionId: competitionId ? String(competitionId) : null, fixture, gameweek };
+}
+
+function getSnapshotForGameweek(team, gameweekNumber) {
+  const current = getMapValue(team.lineupSnapshots, String(gameweekNumber));
+  const all = team.lineupSnapshots && typeof team.lineupSnapshots.entries === "function"
+    ? Array.from(team.lineupSnapshots.entries())
+    : Object.entries(team.lineupSnapshots || {});
+  const previous = all
+    .filter(([key, value]) => /^\d+$/.test(String(key)) && Number(key) < Number(gameweekNumber) && value)
+    .sort(([a], [b]) => Number(b) - Number(a))[0]?.[1];
+  return current || previous || getMapValue(team.lineupSnapshots, "default") || {};
+}
+
+function resolveStartingLineup(team, gameweekNumber, played, playerPosition) {
+  const stored = getSnapshotForGameweek(team, gameweekNumber);
+  const snapshot = getFantasyTeamGwSnapshot(team, gameweekNumber);
+  const squad = (stored.squad?.length ? stored.squad : snapshot.squad).map(String);
+  const starters = (stored.starting?.length ? stored.starting : snapshot.starting).map(String);
+  if (squad.length !== 15 || starters.length !== 11) {
+    return {
+      squad,
+      starters,
+      resolvedStarting: starters,
+      replacements: new Map(),
+      captain: stored.captain ? String(stored.captain) : snapshot.captain,
+      viceCaptain: stored.viceCaptain ? String(stored.viceCaptain) : snapshot.viceCaptain,
+    };
+  }
+  const bench = squad.filter((id) => !starters.includes(id));
+  const category = (id) => playerPosition.get(id) || "MID";
+  const counts = { GK: 0, DEF: 0, MID: 0, FWD: 0 };
+  for (const id of starters) counts[category(id)]++;
+  const replacements = new Map();
+  for (const outId of starters) {
+    if (played.has(outId) || replacements.size >= 4) continue;
+    const outCategory = category(outId);
+    const candidates = bench.filter((id) => played.has(id) && ![...replacements.values()].includes(id));
+    candidates.sort((a, b) => Number(category(b) === outCategory) - Number(category(a) === outCategory));
+    const replacement = candidates.find((inId) => {
+      const inCategory = category(inId);
+      if (outCategory === "GK" || inCategory === "GK") return outCategory === "GK" && inCategory === "GK";
+      const next = { ...counts, [outCategory]: counts[outCategory] - 1, [inCategory]: counts[inCategory] + 1 };
+      return next.DEF >= 3 && next.DEF <= 5 && next.MID >= 3 && next.MID <= 5 && next.FWD >= 1 && next.FWD <= 3;
+    });
+    if (!replacement) continue;
+    counts[outCategory]--;
+    counts[category(replacement)]++;
+    replacements.set(outId, replacement);
+  }
+  const resolvedStarting = starters.map((id) => replacements.get(id) || id);
+  const captain = stored.captain ? String(stored.captain) : snapshot.captain;
+  const viceCaptain = stored.viceCaptain ? String(stored.viceCaptain) : snapshot.viceCaptain;
+  const resolvedCaptain = captain && played.has(captain)
+    ? captain
+    : (replacements.get(String(captain || ""))
+      || (viceCaptain && played.has(viceCaptain) ? viceCaptain : null)
+      || replacements.get(String(viceCaptain || ""))
+      || captain);
+  const resolvedVice = viceCaptain && played.has(viceCaptain)
+    ? viceCaptain
+    : (replacements.get(String(viceCaptain || "")) || viceCaptain);
+  return { squad, starters, resolvedStarting, replacements, captain: resolvedCaptain, viceCaptain: resolvedVice };
 }
 
 async function main() {
@@ -169,66 +218,144 @@ async function main() {
 
   const expectedByTeam = new Map();
   const auditedMatchIds = new Set();
+  const auditedCompetitionByMatch = new Map();
   const auditedGameweeks = new Set();
+  const matchContexts = [];
+  const gameweekStateCache = new Map();
 
   for (const team of teams) {
     expectedByTeam.set(String(team._id), { matchPoints: {}, gameweekPoints: {} });
   }
 
   for (const match of matches) {
-    const gameweekNumber = await getGameweekNumber(match);
-    if (gameweekFilter && Number(gameweekFilter) !== Number(gameweekNumber)) continue;
+    const context = await getMatchContext(match);
+    if (!context || (gameweekFilter && Number(gameweekFilter) !== Number(context.number))) continue;
+    matchContexts.push({ match, ...context });
+  }
+
+  const loadGameweekState = async (competitionId, gameweekNumber, knownGameweek) => {
+    const cacheKey = `${competitionId || "none"}:${gameweekNumber}`;
+    if (gameweekStateCache.has(cacheKey)) return gameweekStateCache.get(cacheKey);
+    let gameweek = knownGameweek;
+    if (!gameweek && competitionId) gameweek = await Gameweek.findOne({ competitionId, number: gameweekNumber }).lean().exec();
+    const fixtureIds = (gameweek?.fixtures || []).map(String);
+    const fixtures = fixtureIds.length
+      ? await Fixture.find({ _id: { $in: fixtureIds } }).lean().exec()
+      : gameweek?._id ? await Fixture.find({ gameweek: gameweek._id }).lean().exec() : [];
+    const activeFixtures = fixtures.filter((fixture) => !fixture.bye && fixture.match);
+    const matchIds = activeFixtures.map((fixture) => String(fixture.match));
+    const gwMatches = matchIds.length ? await Match.find({ _id: { $in: matchIds } }).lean().exec() : [];
+    const complete = activeFixtures.length > 0
+      && gwMatches.length === activeFixtures.length
+      && gwMatches.every((gwMatch) => gwMatch.fulltime);
+    const played = new Set();
+    const markPlayed = (value) => { if (value) played.add(toIdString(value)); };
+    for (const gwMatch of gwMatches) {
+      for (const id of [...(gwMatch.lineups?.home || []), ...(gwMatch.lineups?.away || [])]) markPlayed(id);
+      for (const sub of gwMatch.substitutions || []) { markPlayed(sub.playerIn); markPlayed(sub.playerOut); }
+      for (const goal of gwMatch.goals || []) for (const id of [goal.scorer, goal.assist, goal.ownBy]) markPlayed(id);
+      for (const card of gwMatch.cards || []) markPlayed(card.player);
+      markPlayed(gwMatch.manOftheMatch);
+    }
+    const state = { complete, played };
+    gameweekStateCache.set(cacheKey, state);
+    return state;
+  };
+
+  for (const { match, number: gameweekNumber, competitionId, gameweek } of matchContexts) {
     if (gameweekNumber == null) continue;
 
     const matchId = String(match._id);
     auditedMatchIds.add(matchId);
-    auditedGameweeks.add(String(gameweekNumber));
+    auditedCompetitionByMatch.set(matchId, competitionId);
+    const gameweekKey = `${competitionId || "none"}:${gameweekNumber}`;
+    auditedGameweeks.add(gameweekKey);
 
     const homeTeamId = toIdString(match.homeTeam);
     const awayTeamId = toIdString(match.awayTeam);
     const homeScore = asNumber(match.homeScore);
     const awayScore = asNumber(match.awayScore);
-    const outcomeByTeam = {};
-    if (homeTeamId) outcomeByTeam[homeTeamId] = homeScore > awayScore ? "win" : homeScore === awayScore ? "draw" : "loss";
-    if (awayTeamId) outcomeByTeam[awayTeamId] = awayScore > homeScore ? "win" : awayScore === homeScore ? "draw" : "loss";
 
     const perfByPlayer = buildPerfByPlayer(match);
     const playerIds = Object.keys(perfByPlayer);
     const playerDocs = await Player.find({ _id: { $in: playerIds } }).populate("team").lean().exec();
     const playerMap = Object.fromEntries(playerDocs.map((player) => [String(player._id), player]));
 
+    const matchTeamByPlayer = new Map();
+    const markMatchTeam = (playerId, teamId) => {
+      const playerKey = toIdString(playerId);
+      const teamKey = toIdString(teamId);
+      if (playerKey && (teamKey === homeTeamId || teamKey === awayTeamId)) matchTeamByPlayer.set(playerKey, teamKey);
+    };
+    for (const playerId of match.lineups?.home || []) markMatchTeam(playerId, homeTeamId);
+    for (const playerId of match.lineups?.away || []) markMatchTeam(playerId, awayTeamId);
+    for (const playerId of match.bench?.home || []) markMatchTeam(playerId, homeTeamId);
+    for (const playerId of match.bench?.away || []) markMatchTeam(playerId, awayTeamId);
+    for (const sub of match.substitutions || []) {
+      markMatchTeam(sub.playerIn, sub.team);
+      markMatchTeam(sub.playerOut, sub.team);
+    }
+    for (const goal of match.goals || []) {
+      const scoringTeam = toIdString(goal.team);
+      markMatchTeam(goal.scorer, scoringTeam);
+      markMatchTeam(goal.assist, scoringTeam);
+      markMatchTeam(goal.ownBy, scoringTeam === homeTeamId ? awayTeamId : scoringTeam === awayTeamId ? homeTeamId : null);
+    }
+    for (const card of match.cards || []) markMatchTeam(card.player, card.team);
+
     const playerPoints = {};
     for (const pid of playerIds) {
       const player = playerMap[pid];
       if (!player) continue;
       const perf = perfByPlayer[pid] || {};
-      const playerTeamId = toIdString(player.team);
-      const conceded = playerTeamId === homeTeamId ? awayScore : playerTeamId === awayTeamId ? homeScore : 0;
+      const currentTeamId = toIdString(player.team);
+      const playerTeamId = matchTeamByPlayer.get(pid)
+        || (currentTeamId === homeTeamId || currentTeamId === awayTeamId ? currentTeamId : null);
+      const conceded = playerTeamId === homeTeamId ? awayScore : playerTeamId === awayTeamId ? homeScore : null;
       playerPoints[pid] = calculatePlayerMatchPoints(
         perf,
         normalizePositionCategory(player.position),
         conceded,
         perf.started,
-        perf.subOn,
-        playerTeamId ? outcomeByTeam[playerTeamId] : null
+        perf.subOn
       );
     }
 
-    for (const team of teams) {
+    const gameweekState = await loadGameweekState(competitionId, gameweekNumber, gameweek);
+    const eligibleTeams = teams.filter((team) => competitionId
+      ? toIdString(team.competitionId) === competitionId
+      : !team.competitionId);
+    const squadPlayerIds = eligibleTeams.flatMap((team) => getSnapshotForGameweek(team, gameweekNumber).squad?.length
+      ? getSnapshotForGameweek(team, gameweekNumber).squad.map(String)
+      : getFantasyTeamGwSnapshot(team, gameweekNumber).squad);
+    const squadPlayers = squadPlayerIds.length ? await Player.find({ _id: { $in: squadPlayerIds } }).select("position").lean().exec() : [];
+    const playerPosition = new Map(squadPlayers.map((player) => [String(player._id), normalizePositionCategory(player.position)]));
+
+    for (const team of eligibleTeams) {
       if (team.effectiveGameweek && Number(team.effectiveGameweek) > Number(gameweekNumber)) continue;
 
       const benchBoostActive = isPowerupActiveForGw(team, "benchBoost", gameweekNumber);
       const tripleCaptainActive = isPowerupActiveForGw(team, "tripleCaptain", gameweekNumber);
       const snapshot = getFantasyTeamGwSnapshot(team, gameweekNumber);
-      const startingSet = new Set(snapshot.starting.map(String));
-      const eligibleSet = new Set((benchBoostActive ? snapshot.squad : snapshot.starting).map(String));
+      const stored = getSnapshotForGameweek(team, gameweekNumber);
+      const resolved = gameweekState.complete
+        ? resolveStartingLineup(team, gameweekNumber, gameweekState.played, playerPosition)
+        : {
+            squad: snapshot.squad.map(String),
+            starters: (stored.starting?.length ? stored.starting : snapshot.starting).map(String),
+            resolvedStarting: (stored.starting?.length ? stored.starting : snapshot.starting).map(String),
+            captain: stored.captain ? String(stored.captain) : snapshot.captain,
+            viceCaptain: stored.viceCaptain ? String(stored.viceCaptain) : snapshot.viceCaptain,
+          };
+      const startingSet = new Set(resolved.resolvedStarting);
+      const eligibleSet = benchBoostActive ? new Set(resolved.squad) : startingSet;
 
       let total = 0;
       const contributors = [];
       for (const [pid, basePoints] of Object.entries(playerPoints)) {
         if (!eligibleSet.has(pid)) continue;
-        const isCaptain = snapshot.captain && String(snapshot.captain) === pid;
-        const isVice = snapshot.viceCaptain && String(snapshot.viceCaptain) === pid;
+        const isCaptain = resolved.captain && String(resolved.captain) === pid;
+        const isVice = resolved.viceCaptain && String(resolved.viceCaptain) === pid;
         const countedPoints = isCaptain ? asNumber(basePoints) * (tripleCaptainActive ? 3 : 2) : asNumber(basePoints);
         total += countedPoints;
         contributors.push({
@@ -242,11 +369,11 @@ async function main() {
           tripleCaptainActive,
         });
       }
-      if (!contributors.length) continue;
 
       const expected = expectedByTeam.get(String(team._id));
       expected.matchPoints[matchId] = { points: total, gameweek: gameweekNumber, contributors };
-      expected.gameweekPoints[String(gameweekNumber)] = asNumber(expected.gameweekPoints[String(gameweekNumber)]) + total;
+      const gwPointsKey = gameweekKey;
+      expected.gameweekPoints[gwPointsKey] = asNumber(expected.gameweekPoints[gwPointsKey]) + total;
     }
   }
 
@@ -258,6 +385,9 @@ async function main() {
     const actualGameweekPoints = mapToObject(team.gameweekPoints);
 
     for (const matchId of auditedMatchIds) {
+      const matchCompetitionId = auditedCompetitionByMatch.get(matchId);
+      const teamCompetitionId = toIdString(team.competitionId);
+      if ((matchCompetitionId && teamCompetitionId !== matchCompetitionId) || (!matchCompetitionId && teamCompetitionId)) continue;
       const actual = actualMatchPoints[matchId]?.points;
       const expectedMatch = expected.matchPoints[matchId]?.points;
       if (asNumber(actual) !== asNumber(expectedMatch)) {
@@ -265,9 +395,12 @@ async function main() {
       }
     }
 
-    for (const gw of auditedGameweeks) {
+    for (const gwKey of auditedGameweeks) {
+      const [competitionKey, gw] = gwKey.split(":");
+      const teamCompetitionId = toIdString(team.competitionId);
+      if ((competitionKey !== "none" && teamCompetitionId !== competitionKey) || (competitionKey === "none" && teamCompetitionId)) continue;
       const actual = actualGameweekPoints[gw];
-      const expectedGw = expected.gameweekPoints[gw];
+      const expectedGw = expected.gameweekPoints[gwKey];
       if (asNumber(actual) !== asNumber(expectedGw)) {
         issues.push({ teamId, type: "gameweek", gameweek: gw, actual: asNumber(actual), expected: asNumber(expectedGw) });
       }
@@ -276,6 +409,9 @@ async function main() {
     if (fix) {
       const nextMatchPoints = { ...actualMatchPoints };
       for (const matchId of auditedMatchIds) {
+        const matchCompetitionId = auditedCompetitionByMatch.get(matchId);
+        const teamCompetitionId = toIdString(team.competitionId);
+        if ((matchCompetitionId && teamCompetitionId !== matchCompetitionId) || (!matchCompetitionId && teamCompetitionId)) continue;
         if (expected.matchPoints[matchId]) nextMatchPoints[matchId] = expected.matchPoints[matchId];
         else delete nextMatchPoints[matchId];
       }
