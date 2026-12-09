@@ -184,6 +184,10 @@ function rebuildFantasyTeamTotals(teamDoc) {
   return { byGameweek, total };
 }
 
+function bindSession(query, session) {
+  return session ? query.session(session) : query;
+}
+
 function getCurrentSquadIds(teamDoc) {
   return (teamDoc.players || [])
     .map((entry) => toIdString(entry?.player))
@@ -1127,12 +1131,12 @@ function positionForPlayer(player) {
 
 async function applyAutomaticBenchSubs(competitionId, gameweekNumber, session) {
   if (!gameweekNumber) return;
-  const gameweek = await Gameweek.findOne({ competitionId, number: gameweekNumber }).session(session).lean();
+  const gameweek = await bindSession(Gameweek.findOne({ competitionId, number: gameweekNumber }), session).lean().exec();
   if (!gameweek) return;
-  const fixtures = await Fixture.find({ _id: { $in: gameweek.fixtures } }).session(session).lean();
+  const fixtures = await bindSession(Fixture.find({ _id: { $in: gameweek.fixtures } }), session).lean().exec();
   const matchIds = fixtures.map((f) => f.match).filter(Boolean);
   if (!matchIds.length) return;
-  const matches = await Match.find({ _id: { $in: matchIds } }).session(session).lean();
+  const matches = await bindSession(Match.find({ _id: { $in: matchIds } }), session).lean().exec();
   if (matches.length !== matchIds.length || matches.some((m) => !m.fulltime)) return;
 
   const played = new Set();
@@ -1143,7 +1147,7 @@ async function applyAutomaticBenchSubs(competitionId, gameweekNumber, session) {
     for (const card of match.cards || []) if (card.player) played.add(String(card.player));
     if (match.manOftheMatch) played.add(String(match.manOftheMatch));
   }
-  const stats = await Player.find({ "fantasyStats.match": { $in: matchIds } }).session(session).select("position fantasyStats").lean();
+  const stats = await bindSession(Player.find({ "fantasyStats.match": { $in: matchIds } }), session).select("position fantasyStats").lean().exec();
   const playerById = new Map(stats.map((p) => [String(p._id), p]));
   const pointsByMatch = new Map();
   for (const p of stats) for (const stat of p.fantasyStats || []) {
@@ -1155,9 +1159,9 @@ async function applyAutomaticBenchSubs(competitionId, gameweekNumber, session) {
     pointsByMatch.get(matchKey).set(String(p._id), Number(stat.points || 0));
   }
 
-  const fantasyTeams = await FantasyTeam.find({ competitionId }).session(session).exec();
+  const fantasyTeams = await bindSession(FantasyTeam.find({ competitionId }), session).exec();
   const allSquadIds = fantasyTeams.flatMap((team) => getFantasyTeamGwSnapshot(team, gameweekNumber).squad.map(String));
-  const allPlayerDocs = await Player.find({ _id: { $in: allSquadIds } }).session(session).select("position").lean();
+  const allPlayerDocs = await bindSession(Player.find({ _id: { $in: allSquadIds } }), session).select("position").lean().exec();
   for (const player of allPlayerDocs) if (!playerById.has(String(player._id))) playerById.set(String(player._id), player);
   for (const team of fantasyTeams) {
     if (team.effectiveGameweek && team.effectiveGameweek > gameweekNumber) continue;
@@ -1226,10 +1230,11 @@ async function applyAutomaticBenchSubs(competitionId, gameweekNumber, session) {
         contributions.push({ playerId, points, countedPoints, isStarting: startingSet.has(playerId), isCaptain, isVice: String(resolvedVice || "") === playerId });
       }
       matchPoints[String(match._id)] = { points: total, gameweek: gameweekNumber, contributors: contributions };
-      await Match.updateOne(
+      const updateMatchPoints = Match.updateOne(
         { _id: match._id },
         { $set: { [`fantasyTeamPoints.${String(team._id)}`]: total } },
-      ).session(session).exec();
+      );
+      await bindSession(updateMatchPoints, session).exec();
     }
 
     team.matchPoints = matchPoints;
@@ -1243,7 +1248,7 @@ async function applyAutomaticBenchSubs(competitionId, gameweekNumber, session) {
     team.markModified("matchPoints");
     team.markModified("gameweekPoints");
     team.markModified("lineupSnapshots");
-    await team.save({ session });
+    await team.save(session ? { session } : {});
   }
 }
 
@@ -1389,9 +1394,9 @@ export async function computePointsForMatch(matchId) {
       if (gameweekNumber != null) {
         await Match.updateOne({ _id: match._id }, { $set: { gameweek: gameweekNumber, fantasyProcessed: true } }).session(session).exec();
       }
-      await applyAutomaticBenchSubs(fixtureCompetitionId, gameweekNumber, session);
       await session.commitTransaction();
       session.endSession();
+      await applyAutomaticBenchSubs(fixtureCompetitionId, gameweekNumber);
       return { success: true, players: 0, gameweekNumber };
     }
 
@@ -1566,10 +1571,13 @@ export async function computePointsForMatch(matchId) {
     if (Object.keys(matchFantasyTeamPoints).length > 0) matchUpdate.fantasyTeamPoints = matchFantasyTeamPoints;
     await Match.updateOne({ _id: match._id }, { $set: matchUpdate }).session(session).exec();
 
-    await applyAutomaticBenchSubs(fixtureCompetitionId, gameweekNumber, session);
-
     await session.commitTransaction();
     session.endSession();
+
+    // Automatic substitutions touch every completed match and fantasy team in
+    // this gameweek. Run them after the match scoring transaction commits so a
+    // large gameweek cannot abort the core player/team points transaction.
+    await applyAutomaticBenchSubs(fixtureCompetitionId, gameweekNumber);
 
     return { success: true, playerPointsCount: Object.keys(playerPoints).length, matchFantasyTeamPoints, gameweekNumber };
   } catch (err) {
