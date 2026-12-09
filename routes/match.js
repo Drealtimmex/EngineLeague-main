@@ -1,5 +1,5 @@
 import express from "express";
-import { getGameweeksWithMatches,getMatchesByTeam,getSingleMatchById,revertMatchFulltime,revertMatchEvent,updateMatch} from "../controllers/match.js";
+import { getGameweeksWithMatches,getMatchesByTeam,getSingleMatchById,revertMatchFulltime,revertMatchEvent,updateMatch,recalculateFantasyForMatch} from "../controllers/match.js";
 import { verifyToken } from "../verifyToken.js";
 import { addMatchListener } from "../utils/liveMatchEvents.js";
 
@@ -23,6 +23,7 @@ router.get("/:id",getSingleMatchById)
 router.put("/",verifyToken, updateMatch);
 router.post("/:id/revert-fulltime", verifyToken, revertMatchFulltime);
 router.post("/:id/revert-event", verifyToken, revertMatchEvent);
+router.post("/:id/recalculate-fantasy", verifyToken, recalculateFantasyForMatch);
 
 
 export default router;

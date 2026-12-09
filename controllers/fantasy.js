@@ -1316,6 +1316,15 @@ export async function computePointsForMatch(matchId) {
       }
     });
 
+    // Recorded match actions prove that a player took part. If an admin forgot
+    // to save the lineup/substitution list, do not erase a scorer's or carded
+    // player's fantasy contribution by treating that player as a non-appearance.
+    for (const perf of Object.values(perfByPlayer)) {
+      if (!perf.started && !perf.subOn && (perf.goals || perf.assists || perf.yellowCards || perf.redCard || perf.manOfTheMatch)) {
+        perf.subOn = true;
+      }
+    }
+
     // Include players scored previously for this match so removed/corrected
     // events are recalculated back to zero rather than left in season totals.
     const previouslyScored = await Player.find({ "fantasyStats.match": match._id }).session(session).select("_id").lean().exec();
@@ -1327,7 +1336,11 @@ export async function computePointsForMatch(matchId) {
     // Determine gameweekNumber
     let gameweekNumber = null;
     const fixture = await Fixture.findOne({ match: match._id }).populate("gameweek").lean().exec();
-    const fixtureCompetitionId = fixture?.competitionId ? String(fixture.competitionId) : null;
+    let fixtureCompetitionId = fixture?.competitionId ? String(fixture.competitionId) : null;
+    if (!fixtureCompetitionId && homeTeamId) {
+      const homeTeam = await Team.findById(homeTeamId).session(session).select("competitionId").lean().exec();
+      fixtureCompetitionId = homeTeam?.competitionId ? String(homeTeam.competitionId) : null;
+    }
     if (fixture) {
       if (fixture.gameweek && typeof fixture.gameweek === "object" && fixture.gameweek.number != null) {
         gameweekNumber = Number(fixture.gameweek.number);
@@ -1343,8 +1356,8 @@ export async function computePointsForMatch(matchId) {
       const gwDoc = await Gameweek.findOne({ fixtures: match._id }).lean().exec();
       if (gwDoc) gameweekNumber = gwDoc.number;
     }
-    if (gameweekNumber == null && match.date) {
-      const gwByDate = await Gameweek.findOne({ deadline: { $gt: new Date(match.date) } }).sort({ number: 1 }).lean().exec();
+    if (gameweekNumber == null && match.date && fixtureCompetitionId) {
+      const gwByDate = await Gameweek.findOne({ competitionId: fixtureCompetitionId, deadline: { $gt: new Date(match.date) } }).sort({ number: 1 }).session(session).lean().exec();
       if (gwByDate) gameweekNumber = gwByDate.number;
     }
 

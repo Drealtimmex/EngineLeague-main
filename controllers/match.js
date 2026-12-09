@@ -969,6 +969,12 @@ export const updateMatch = async (req, res, next) => {
         await computePointsForMatch(match._id);
       } catch (err) {
         console.error("Error computing fantasy points for match:", err);
+        return res.status(500).json({
+          success: false,
+          matchFinalized: true,
+          fantasyProcessed: false,
+          message: `Match was marked full-time, but fantasy scoring failed: ${err?.message || "unknown scoring error"}. Use Recalculate fantasy points to retry.`,
+        });
       }
     }
 
@@ -1005,6 +1011,25 @@ export const updateMatch = async (req, res, next) => {
     session.endSession();
     console.error("Error updating match:", error);
     return next(createError(500, "Error updating match"));
+  }
+};
+
+// Retry scoring after a transient database/transaction failure without asking
+// admins to revert the result and change match state again.
+export const recalculateFantasyForMatch = async (req, res, next) => {
+  try {
+    const user = await User.findById(req.user?.id).select("role").lean().exec();
+    if (!user) return next(createError(404, "User not found"));
+    if (user.role !== "admin") return next(createError(403, "Only admins can recalculate fantasy points"));
+    const match = await Match.findById(req.params.id).select("fulltime").lean().exec();
+    if (!match) return next(createError(404, "Match not found"));
+    if (!match.fulltime) return next(createError(400, "Mark the match full-time before recalculating fantasy points"));
+    const result = await computePointsForMatch(req.params.id);
+    publishMatchUpdate(req.params.id, { matchId: String(req.params.id), type: "fantasy-recalculated", updatedAt: new Date().toISOString() });
+    return res.status(200).json({ success: true, message: "Fantasy points recalculated", data: result });
+  } catch (error) {
+    console.error("Fantasy points retry failed:", error);
+    return next(createError(500, `Fantasy points could not be recalculated: ${error?.message || "unknown scoring error"}`));
   }
 };
 

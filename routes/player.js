@@ -12,6 +12,6 @@ router.get("/team/:teamId", getPlayersByTeam);
 router.get("/", getAllPlayers);
 router.get("/:id", getPlayer);
 router.delete("/:id",deletePlayer)
-router.put("/:playerId",updatePlayer)
+router.put("/:playerId",verifyToken,updatePlayer)
 
 export default router;

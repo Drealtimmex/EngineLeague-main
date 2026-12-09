@@ -249,18 +249,27 @@ export const getAllPlayers = async (req, res, next) => {
   export const updatePlayer = async (req, res) => {
     try {
         const { playerId } = req.params;
-        const { ...updateData } = req.body;
-  
+        const user = await User.findById(req.user?.id).select("role").lean().exec();
+        if (!user) return res.status(401).json({ success: false, message: "Sign in required" });
+        if (user.role !== "admin") return res.status(403).json({ success: false, message: "Only admins can edit player records" });
 
         const player = await Player.findById(playerId);
         if (!player) return res.status(404).json({ message: "Player not found" });
+        const allowed = ["name", "team", "position", "playerPic", "preferredFoot", "price"];
+        for (const field of allowed) if (Object.prototype.hasOwnProperty.call(req.body, field)) player[field] = req.body[field];
 
-       
-
-        // Update Player
-        const updatedPlayer = await Player.findByIdAndUpdate(playerId, updateData, { new: true });
-        res.status(200).json({ message: "Player updated successfully", player : updatedPlayer });
+        // These are season totals used by player-stat displays. Match fantasy
+        // points remain event-based and are corrected through match events.
+        const statAliases = { goals: "goals", assists: "assists", yellowCards: "totalyellowCards", redCards: "totalredCards", totalyellowCards: "totalyellowCards", totalredCards: "totalredCards" };
+        for (const [input, field] of Object.entries(statAliases)) {
+          if (!Object.prototype.hasOwnProperty.call(req.body, input)) continue;
+          const value = Number(req.body[input]);
+          if (!Number.isInteger(value) || value < 0) return res.status(400).json({ success: false, message: `${input} must be a whole number at least 0` });
+          player[field] = value;
+        }
+        await player.save();
+        res.status(200).json({ success: true, message: "Player updated successfully", player });
     } catch (error) {
-        res.status(500).json({ message: "Server error", error: error.message });
+        res.status(500).json({ success: false, message: error.message || "Server error while updating player" });
     }
 };
