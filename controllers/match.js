@@ -1192,6 +1192,7 @@ export const getMatchesByTeam = async (req, res, next) => {
           number: gameweek.number,
           stage: gameweek.stage || "regular",
           deadline: gameweek.deadline || null,
+          fantasyAutoSubsProcessedAt: gameweek.fantasyAutoSubsProcessedAt || null,
           fixtures: formattedFixtures,
         };
       })
